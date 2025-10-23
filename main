@@ -1,0 +1,641 @@
+// main.cpp
+#include <iostream>
+#include <fstream>
+#include <vector>
+#include <string>
+#include <map>
+#include <set>
+#include <algorithm>
+#include <cctype>
+
+using namespace std;
+
+/*
+   LR(1) parser using user's grammar (exact grammar provided).
+   Produces "SI" if input accepted, otherwise "NO".
+*/
+
+// -------------------- Token / Lexer --------------------
+struct Token {
+    string type;   // token name that grammar expects (e.g. "id", "num", "asign", "endT", ...)
+    string lexeme;
+    int line;
+};
+
+vector<Token> tokens;
+vector<Token> lexErrors;
+
+char peek_char(int pos, const vector<char>& v) {
+    if (pos + 1 < (int)v.size()) return v[pos + 1];
+    return '\0';
+}
+void adv(int& pos) { pos++; }
+
+bool is_ident_start(char c) { return isalpha((unsigned char)c) || c == '_'; }
+bool is_ident_part(char c) { return isalnum((unsigned char)c) || c == '_'; }
+
+void get_token(const vector<char>& v, int& i, int& line) {
+    while (i < (int)v.size()) {
+        char c = v[i];
+        if (c == ' ' || c == '\t') { adv(i); continue; }
+        if (c == '\n') { line++; adv(i); continue; }
+
+        // Two-char tokens first
+        if (c == '>' && peek_char(i, v) == '=') { tokens.push_back({ "mayeq", ">=", line }); adv(i); adv(i); return; }
+        if (c == '<' && peek_char(i, v) == '=') { tokens.push_back({ "meneq", "<=", line }); adv(i); adv(i); return; }
+        if (c == '!' && peek_char(i, v) == '=') { tokens.push_back({ "neq", "!=", line }); adv(i); adv(i); return; }
+        if (c == '=' && peek_char(i, v) == '=') { tokens.push_back({ "eq", "==", line }); adv(i); adv(i); return; }
+
+        // Single-char tokens
+        if (c == '>') { tokens.push_back({ "mayor", ">", line }); adv(i); return; }
+        if (c == '<') { tokens.push_back({ "menor", "<", line }); adv(i); return; }
+        if (c == '=') { tokens.push_back({ "asign", "=", line }); adv(i); return; }
+        if (c == '+') { tokens.push_back({ "sum", "+", line }); adv(i); return; }
+        if (c == '-') { tokens.push_back({ "res", "-", line }); adv(i); return; }
+        if (c == '*') { tokens.push_back({ "mul", "*", line }); adv(i); return; }
+        if (c == ',') { tokens.push_back({ "coma", ",", line }); adv(i); return; }
+        if (c == ';') { tokens.push_back({ "endT", ";", line }); adv(i); return; }
+        if (c == '(') { tokens.push_back({ "lpar", "(", line }); adv(i); return; }
+        if (c == ')') { tokens.push_back({ "rpar", ")", line }); adv(i); return; }
+        if (c == '{') { tokens.push_back({ "lbra", "{", line }); adv(i); return; }
+        if (c == '}') { tokens.push_back({ "rbra", "}", line }); adv(i); return; }
+        if (c == '[') { tokens.push_back({ "lcor", "[", line }); adv(i); return; }
+        if (c == ']') { tokens.push_back({ "rcor", "]", line }); adv(i); return; }
+        if (c == '"') {
+            int startLine = line;
+            string val; adv(i);
+            while (i < (int)v.size() && v[i] != '"') {
+                if (v[i] == '\n') line++;
+                val.push_back(v[i]);
+                adv(i);
+            }
+            if (i >= (int)v.size() || v[i] != '"') {
+                lexErrors.push_back({ "error", "unclosed string", startLine });
+                return;
+            }
+            else {
+                adv(i); // consume closing "
+                tokens.push_back({ "str", val, startLine });
+                return;
+            }
+        }
+
+        // numeric literal (integer)
+        if (isdigit((unsigned char)c)) {
+            string num; num.push_back(c); adv(i);
+            while (i < (int)v.size() && isdigit((unsigned char)v[i])) { num.push_back(v[i]); adv(i); }
+            tokens.push_back({ "num", num, line });
+            return;
+        }
+
+        // identifier, keyword or $ types ($n, $s, $b)
+        if (is_ident_start(c) || c == '$') {
+            if (c == '$') {
+                char p = peek_char(i, v);
+                if (p == 'n') { tokens.push_back({ "entero", "$n", line }); adv(i); adv(i); return; }
+                if (p == 's') { tokens.push_back({ "strin", "$s", line }); adv(i); adv(i); return; }
+                if (p == 'b') { tokens.push_back({ "booleanT", "$b", line }); adv(i); adv(i); return; }
+                // unknown $ sequence
+                lexErrors.push_back({ "error", string(1,c), line });
+                adv(i); return;
+            }
+
+            string id; id.push_back(c); adv(i);
+            while (i < (int)v.size() && is_ident_part(v[i])) { id.push_back(v[i]); adv(i); }
+
+            // map keyword lexemes to token types expected by grammar
+            if (id == "define") tokens.push_back({ "define", id, line });
+            else if (id == "when") tokens.push_back({ "when", id, line });
+            else if (id == "but") tokens.push_back({ "but", id, line });
+            else if (id == "for") tokens.push_back({ "forT", id, line });
+            else if (id == "true") tokens.push_back({ "trueT", id, line });
+            else if (id == "false") tokens.push_back({ "falseT", id, line });
+            else if (id == "entero") tokens.push_back({ "entero", id, line });
+            else if (id == "boolean") tokens.push_back({ "booleanT", id, line });
+            else if (id == "string") tokens.push_back({ "strin", id, line });
+            else tokens.push_back({ "id", id, line });
+            return;
+        }
+
+        // otherwise lex error for unknown char
+        lexErrors.push_back({ "error", string(1,c), line });
+        adv(i);
+        return;
+    }
+}
+
+// -------------------- Grammar / LR(1) structures --------------------
+struct Symbol {
+    bool isTerminal; // true => terminal, false => nonterminal
+    string name;
+    Symbol() : isTerminal(true), name("") {}
+    Symbol(bool t, const string& n) : isTerminal(t), name(n) {}
+    bool operator==(const Symbol& o) const { return isTerminal == o.isTerminal && name == o.name; }
+    bool operator<(const Symbol& o) const {
+        if (isTerminal != o.isTerminal) return isTerminal < o.isTerminal;
+        return name < o.name;
+    }
+};
+
+struct Production {
+    string left;            // nonterminal name
+    vector<Symbol> body;    // possibly empty => epsilon
+};
+
+// helper to convert symbol to display string
+string symToString(const Symbol& s) {
+    if (s.isTerminal) return string("T:") + s.name;
+    return string("N:") + s.name;
+}
+
+
+struct Item {
+    string left;
+    vector<Symbol> before;  // symbols before dot
+    vector<Symbol> after;   // symbols after dot
+    set<string> lookahead;  // terminal names
+    // operator< for set usage
+    bool operator<(const Item& o) const {
+        if (left != o.left) return left < o.left;
+        if (before != o.before) return before < o.before;
+        if (after != o.after) return after < o.after;
+        return lookahead < o.lookahead;
+    }
+    bool operator==(const Item& o) const {
+        return left == o.left && before == o.before && after == o.after && lookahead == o.lookahead;
+    }
+};
+
+
+// -------------------- FIRST and lookahead computations --------------------
+
+// compute FIRST for a sequence of symbols (returns set of terminal names; uses "$" to mean epsilon)
+set<string> FIRST_seq(const vector<Symbol>& seq, const vector<Production>& G) {
+    set<string> result;
+    if (seq.empty()) { result.insert("$"); return result; }
+
+    Symbol s = seq[0];
+    if (s.isTerminal) {
+        result.insert(s.name);
+        return result;
+    }
+    // nonterminal: union FIRST of all productions of that nonterminal
+    for (size_t i = 0;i < G.size();++i) {
+        if (G[i].left == s.name) {
+            // FIRST of body
+            set<string> sub = FIRST_seq(G[i].body, G);
+            result.insert(sub.begin(), sub.end());
+        }
+    }
+    return result;
+}
+
+// compute lookahead for item: if after.size() > 1 compute FIRST(beta) where beta = after[1...]
+// if FIRST(beta) contains epsilon ("$"), union with original lookahead
+set<string> compute_lookahead(const Item& it, const vector<Production>& G) {
+    set<string> res;
+    if (it.after.size() > 1) {
+        vector<Symbol> beta(it.after.begin() + 1, it.after.end());
+        set<string> fb = FIRST_seq(beta, G);
+        res.insert(fb.begin(), fb.end());
+        if (fb.count("$")) {
+            // remove "$" and add original lookahead
+            res.erase("$");
+            for (set<string>::const_iterator it2 = it.lookahead.begin(); it2 != it.lookahead.end(); ++it2) res.insert(*it2);
+        }
+        else {
+            // remove any "$" if present
+            res.erase("$");
+        }
+    }
+    else {
+        for (set<string>::const_iterator it2 = it.lookahead.begin(); it2 != it.lookahead.end(); ++it2) res.insert(*it2);
+    }
+    return res;
+}
+
+// -------------------- closure and goto --------------------
+
+set<Item> closure(const set<Item>& I, const vector<Production>& G) {
+    set<Item> J = I;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        vector<Item> toAdd;
+        for (set<Item>::const_iterator it = J.begin(); it != J.end(); ++it) {
+            if (!it->after.empty()) {
+                Symbol next = it->after[0];
+                if (!next.isTerminal) {
+                    string B = next.name;
+                    // lookahead for new items
+                    set<string> look = compute_lookahead(*it, G);
+                    // for each production B -> gamma
+                    for (size_t p = 0;p < G.size();++p) {
+                        if (G[p].left == B) {
+                            Item newItem;
+                            newItem.left = B;
+                            newItem.before.clear();
+                            newItem.after = G[p].body;
+                            newItem.lookahead = look;
+                            if (J.find(newItem) == J.end()) {
+                                toAdd.push_back(newItem);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (size_t k = 0;k < toAdd.size();++k) {
+            if (J.insert(toAdd[k]).second) changed = true;
+        }
+    }
+    return J;
+}
+
+set<Item> goTo(const set<Item>& I, const Symbol& X, const vector<Production>& G) {
+    set<Item> moved;
+    for (set<Item>::const_iterator it = I.begin(); it != I.end(); ++it) {
+        if (!it->after.empty() && it->after[0] == X) {
+            Item ni = *it;
+            // move symbol X from after to before
+            ni.before.push_back(ni.after[0]);
+            ni.after.erase(ni.after.begin());
+            moved.insert(ni);
+        }
+    }
+    return closure(moved, G);
+}
+
+// helper to find index of a state (set<Item>) in vector of states
+int find_state_index(const vector< set<Item> >& C, const set<Item>& S) {
+    for (size_t i = 0;i < C.size();++i) {
+        if (C[i] == S) return (int)i;
+    }
+    return -1;
+}
+
+// -------------------- MAIN --------------------
+
+int main() {
+    // --- read source file code.txt ---
+    ifstream ifs("code.txt");
+    if (!ifs) {
+        cerr << "No se pudo abrir code.txt\n";
+        cout << "NO\n";
+        return 0;
+    }
+    vector<char> buff;
+    char ch;
+    while (ifs.get(ch)) buff.push_back(ch);
+
+    // --- lexer: produce tokens ---
+    int line = 1;
+    for (int i = 0; i < (int)buff.size(); ) {
+        int before = i;
+        get_token(buff, i, line);
+        if (i == before) { // in case nothing consumed (shouldn't happen)
+            i++;
+        }
+    }
+    if (!lexErrors.empty()) { cout << "NO\n"; return 0; }
+
+    // push end marker
+    tokens.push_back({ "$", "$", line });
+
+    // --- Build grammar EXACTLY as provided by user ---
+    vector<Production> G;
+
+    // helper to append production by left name and list of symbol descriptors
+    // descriptor: prefix "T:" = terminal name, "N:" = nonterminal name
+    auto addProd = [&](const string& L, const vector<string>& bodyDesc) {
+        Production p;
+        p.left = L;
+        p.body.clear();
+        for (size_t i = 0;i < bodyDesc.size();++i) {
+            string d = bodyDesc[i];
+            if (d.size() >= 2 && d[1] == ':') {
+                // if format like "T:name" or "N:name" (not used here)
+            }
+            // we will assume all names in bodyDesc that match a list of known terminals are terminals,
+            // otherwise nonterminals. But to avoid ambiguity, we'll mark terminals that appear in grammar explicitly below.
+        }
+        G.push_back(p); // we'll fill body later
+        };
+
+    // Instead of the above, manually construct productions using Symbol structure.
+    // We'll construct a set of terminal names that the grammar uses (matching lexer output).
+    set<string> terminalNames;
+    // from grammar: mayeq, mayor, meneq, menor, eq, neq, sum, res, mul
+    terminalNames.insert("mayeq"); terminalNames.insert("mayor"); terminalNames.insert("meneq"); terminalNames.insert("menor");
+    terminalNames.insert("eq"); terminalNames.insert("neq");
+    terminalNames.insert("sum"); terminalNames.insert("res"); terminalNames.insert("mul");
+    // other terminals
+    terminalNames.insert("num"); terminalNames.insert("str"); terminalNames.insert("trueT"); terminalNames.insert("falseT");
+    terminalNames.insert("id"); terminalNames.insert("entero"); terminalNames.insert("booleanT"); terminalNames.insert("strin");
+    terminalNames.insert("forT"); terminalNames.insert("define"); terminalNames.insert("when"); terminalNames.insert("but");
+    terminalNames.insert("lpar"); terminalNames.insert("rpar"); terminalNames.insert("lbra"); terminalNames.insert("rbra");
+    terminalNames.insert("coma"); terminalNames.insert("endT"); terminalNames.insert("lcor"); terminalNames.insert("rcor");
+    // Also "$" is end marker
+    terminalNames.insert("$");
+
+    // convenience for constructing Symbols
+    auto T = [&](const string& name)->Symbol { return Symbol(true, name); };
+    auto N = [&](const string& name)->Symbol { return Symbol(false, name); };
+
+    // Now add all productions EXACTLY as user's grammar (order preserved)
+    // We'll use a lambda to push production with vector<Symbol>
+    vector<Production> grammar;
+    auto push = [&](const string& L, const vector<Symbol>& body) {
+        Production p; p.left = L; p.body = body; grammar.push_back(p);
+        };
+
+    
+    push("Program", vector<Symbol>(1, N("decList")));
+    {
+        vector<Symbol> b; b.push_back(N("decl")); b.push_back(N("decList")); push("decList", b);
+    }
+    push("decList", vector<Symbol>()); // epsilon
+    push("decl", vector<Symbol>(1, N("def")));
+    push("decl", vector<Symbol>(1, N("stmt")));
+    push("def", vector<Symbol>()); // placeholder
+    // def: {define, lpar, num, coma, num, rpar, endT}
+    {
+        vector<Symbol> b; b.push_back(T("define")); b.push_back(T("lpar")); b.push_back(T("num"));
+        b.push_back(T("coma")); b.push_back(T("num")); b.push_back(T("rpar")); b.push_back(T("endT"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "def"; grammar[grammar.size() - 1].body = b;
+    }
+    push("varDecNoEnd", vector<Symbol>()); {
+        vector<Symbol> b;
+        b.push_back(N("Type"));
+        b.push_back(T("id"));
+        b.push_back(N("iniOp")); // iniOp -> asign Expr | epsilon
+        grammar.back() = Production();
+        grammar[grammar.size() - 1].left = "varDecNoEnd";
+        grammar[grammar.size() - 1].body = b;
+    }
+    push("stmt", vector<Symbol>(1, N("varDec"))); // stmt -> varDec
+    push("stmt", vector<Symbol>()); // placeholder for assNT endT
+    {
+        vector<Symbol> b; b.push_back(N("assNT")); b.push_back(T("endT"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "stmt"; grammar[grammar.size() - 1].body = b;
+    }
+    push("stmt", vector<Symbol>()); // placeholder for Expr endT
+    {
+        vector<Symbol> b; b.push_back(N("Expr")); b.push_back(T("endT"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "stmt"; grammar[grammar.size() - 1].body = b;
+    }
+    push("stmt", vector<Symbol>(1, N("ifst")));
+    push("stmt", vector<Symbol>(1, N("forSt")));
+    push("stmt", vector<Symbol>(1, T("endT"))); // stmt -> endT
+    push("varDec", vector<Symbol>()); // Type id iniOp endT
+    {
+        vector<Symbol> b; b.push_back(N("Type")); b.push_back(T("id")); b.push_back(N("iniOp")); b.push_back(T("endT"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "varDec"; grammar[grammar.size() - 1].body = b;
+    }
+    push("iniOp", vector<Symbol>()); // asign Expr
+    {
+        vector<Symbol> b; b.push_back(T("asign")); b.push_back(N("Expr"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "iniOp"; grammar[grammar.size() - 1].body = b;
+    }
+    push("iniOp", vector<Symbol>()); // epsilon (empty)
+    push("pos", vector<Symbol>()); // lcor num coma num rcor
+    {
+        vector<Symbol> b; b.push_back(T("lcor")); b.push_back(T("num")); b.push_back(T("coma")); b.push_back(T("num")); b.push_back(T("rcor"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "pos"; grammar[grammar.size() - 1].body = b;
+    }
+    push("pos", vector<Symbol>()); // lcor id coma id rcor
+    {
+        vector<Symbol> b; b.push_back(T("lcor")); b.push_back(T("id")); b.push_back(T("coma")); b.push_back(T("id")); b.push_back(T("rcor"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "pos"; grammar[grammar.size() - 1].body = b;
+    }
+    push("assNT", vector<Symbol>()); // id asign Expr
+    {
+        vector<Symbol> b; b.push_back(T("id")); b.push_back(T("asign")); b.push_back(N("Expr"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "assNT"; grammar[grammar.size() - 1].body = b;
+    }
+    // ifst
+    push("ifst", vector<Symbol>()); // when lpar Expr rpar Block elOp
+    {
+        vector<Symbol> b; b.push_back(T("when")); b.push_back(T("lpar")); b.push_back(N("Expr")); b.push_back(T("rpar")); b.push_back(N("Block")); b.push_back(N("elOp"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "ifst"; grammar[grammar.size() - 1].body = b;
+    }
+    // elOp -> but Block | epsilon
+    push("elOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("but")); b.push_back(N("Block")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "elOp"; grammar[grammar.size() - 1].body = b; }
+    push("elOp", vector<Symbol>()); // epsilon
+    // forSt
+    push("forSt", vector<Symbol>()); {
+        vector<Symbol> b; b.push_back(T("forT")); b.push_back(T("lpar")); b.push_back(N("forIn")); b.push_back(T("endT"));
+        b.push_back(N("forCo")); b.push_back(T("endT")); b.push_back(N("forUp")); b.push_back(T("rpar")); b.push_back(N("Block"));
+        grammar.back() = Production(); grammar[grammar.size() - 1].left = "forSt"; grammar[grammar.size() - 1].body = b;
+    }
+    // forIn -> assNT | varDec | epsilon
+    push("forIn", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("assNT")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "forIn"; grammar[grammar.size() - 1].body = b; }
+    push("forIn", vector<Symbol>()); {
+        vector<Symbol> b;
+        b.push_back(N("varDecNoEnd"));
+        grammar.back() = Production();
+        grammar[grammar.size() - 1].left = "forIn";
+        grammar[grammar.size() - 1].body = b;
+    }    push("forIn", vector<Symbol>()); // epsilon
+    // forCo -> Expr | epsilon
+    push("forCo", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("Expr")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "forCo"; grammar[grammar.size() - 1].body = b; }
+    push("forCo", vector<Symbol>()); // epsilon
+    // forUp -> assNT | Expr | epsilon
+    push("forUp", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("assNT")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "forUp"; grammar[grammar.size() - 1].body = b; }
+    push("forUp", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("Expr")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "forUp"; grammar[grammar.size() - 1].body = b; }
+    push("forUp", vector<Symbol>()); // epsilon
+    // Block -> lbra StmtL rbra
+    push("Block", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("lbra")); b.push_back(N("StmtL")); b.push_back(T("rbra")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Block"; grammar[grammar.size() - 1].body = b; }
+    // StmtL -> stmt StmtL | epsilon
+    push("StmtL", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("stmt")); b.push_back(N("StmtL")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "StmtL"; grammar[grammar.size() - 1].body = b; }
+    push("StmtL", vector<Symbol>()); // epsilon
+    // Type -> entero | booleanT | strin
+    push("Type", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("entero")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Type"; grammar[grammar.size() - 1].body = b; }
+    push("Type", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("booleanT")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Type"; grammar[grammar.size() - 1].body = b; }
+    push("Type", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("strin")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Type"; grammar[grammar.size() - 1].body = b; }
+    // Expr -> Term ExprPrime
+    push("Expr", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("Term")); b.push_back(N("ExprPrime")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Expr"; grammar[grammar.size() - 1].body = b; }
+    // ExprPrime -> relOp Term ExprPrime | addOp Term ExprPrime | epsilon
+    push("ExprPrime", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("relOp")); b.push_back(N("Term")); b.push_back(N("ExprPrime")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "ExprPrime"; grammar[grammar.size() - 1].body = b; }
+    push("ExprPrime", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("addOp")); b.push_back(N("Term")); b.push_back(N("ExprPrime")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "ExprPrime"; grammar[grammar.size() - 1].body = b; }
+    push("ExprPrime", vector<Symbol>()); // epsilon
+    // Term -> Factor TermPrime
+    push("Term", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("Factor")); b.push_back(N("TermPrime")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Term"; grammar[grammar.size() - 1].body = b; }
+    // TermPrime -> mulOp Factor TermPrime | epsilon
+    push("TermPrime", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("mulOp")); b.push_back(N("Factor")); b.push_back(N("TermPrime")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "TermPrime"; grammar[grammar.size() - 1].body = b; }
+    push("TermPrime", vector<Symbol>()); // epsilon
+    // Factor -> lpar Expr rpar | num | str | trueT | falseT | id | pos
+    push("Factor", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("lpar")); b.push_back(N("Expr")); b.push_back(T("rpar")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Factor"; grammar[grammar.size() - 1].body = b; }
+    push("Factor", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("num")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Factor"; grammar[grammar.size() - 1].body = b; }
+    push("Factor", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("str")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Factor"; grammar[grammar.size() - 1].body = b; }
+    push("Factor", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("trueT")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Factor"; grammar[grammar.size() - 1].body = b; }
+    push("Factor", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("falseT")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Factor"; grammar[grammar.size() - 1].body = b; }
+    push("Factor", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("id")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Factor"; grammar[grammar.size() - 1].body = b; }
+    push("Factor", vector<Symbol>()); { vector<Symbol> b; b.push_back(N("pos")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "Factor"; grammar[grammar.size() - 1].body = b; }
+    // relOp -> mayeq | mayor | meneq | menor | eq | neq
+    push("relOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("mayeq")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "relOp"; grammar[grammar.size() - 1].body = b; }
+    push("relOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("mayor")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "relOp"; grammar[grammar.size() - 1].body = b; }
+    push("relOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("meneq")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "relOp"; grammar[grammar.size() - 1].body = b; }
+    push("relOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("menor")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "relOp"; grammar[grammar.size() - 1].body = b; }
+    push("relOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("eq")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "relOp"; grammar[grammar.size() - 1].body = b; }
+    push("relOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("neq")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "relOp"; grammar[grammar.size() - 1].body = b; }
+    // addOp -> sum | res
+    push("addOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("sum")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "addOp"; grammar[grammar.size() - 1].body = b; }
+    push("addOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("res")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "addOp"; grammar[grammar.size() - 1].body = b; }
+    // mulOp -> mul | res
+    push("mulOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("mul")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "mulOp"; grammar[grammar.size() - 1].body = b; }
+    push("mulOp", vector<Symbol>()); { vector<Symbol> b; b.push_back(T("res")); grammar.back() = Production(); grammar[grammar.size() - 1].left = "mulOp"; grammar[grammar.size() - 1].body = b; }
+
+    // Augmented start S' -> Program ; insert at front
+    Production aug; aug.left = "S'"; aug.body.clear(); aug.body.push_back(N("Program"));
+    // We insert augmented at beginning
+    vector<Production> Gaug;
+    Gaug.push_back(aug);
+    for (size_t i = 0;i < grammar.size();++i) Gaug.push_back(grammar[i]);
+    // use Gaug as grammar
+    G = Gaug;
+
+    // --- Build canonical collection C of LR(1) items ---
+    Item startItem; startItem.left = "S'"; startItem.before.clear(); startItem.after.clear(); startItem.after.push_back(N("Program")); startItem.lookahead.clear(); startItem.lookahead.insert("$");
+    set<Item> I0set; I0set.insert(startItem);
+    set<Item> C0 = closure(I0set, G);
+    vector< set<Item> > Cstates; Cstates.push_back(C0);
+
+    // collect all symbols that appear in grammar bodies to iterate transitions
+    vector<Symbol> allSymbols;
+    for (size_t p = 0;p < G.size();++p) {
+        for (size_t k = 0;k < G[p].body.size();++k) {
+            Symbol s = G[p].body[k];
+            bool exists = false;
+            for (size_t t = 0;t < allSymbols.size();++t) if (allSymbols[t] == s) { exists = true; break; }
+            if (!exists) allSymbols.push_back(s);
+        }
+    }
+    // also include nonterminals that may not appear in bodies (rare), add Program etc.
+    // (not strictly necessary here)
+
+    // transitions map key: (stateIndex, symString) => toStateIndex
+    map<pair<int, string>, int> trans;
+    bool changed = true;
+    while (changed) {
+        changed = false;
+        for (size_t i = 0;i < Cstates.size();++i) {
+            for (size_t sidx = 0; sidx < allSymbols.size(); ++sidx) {
+                Symbol X = allSymbols[sidx];
+                set<Item> J = goTo(Cstates[i], X, G);
+                if (J.empty()) continue;
+                int found = find_state_index(Cstates, J);
+                int j;
+                if (found == -1) { j = (int)Cstates.size(); Cstates.push_back(J); changed = true; }
+                else j = found;
+                trans[make_pair((int)i, symToString(X))] = j;
+            }
+        }
+    }
+
+    // ACTION[state][terminal] = "shift n" | "reduce pindex" | "accept"
+        map< int, map<string, string> > ACTION;
+        map< int, map<string, string> > GOTO;
+
+    // precompute for each completed item which production index it corresponds to
+    // production index refers to position in G (0 == augmented)
+    for (size_t i = 0;i < Cstates.size();++i) {
+        // reductions/accept
+        for (set<Item>::const_iterator it = Cstates[i].begin(); it != Cstates[i].end(); ++it) {
+            if (it->after.empty()) {
+                // find production index p such that G[p].left == it->left and G[p].body == it->before
+                int pidx = -1;
+                for (size_t p = 0;p < G.size();++p) {
+                    if (G[p].left == it->left) {
+                        // compare body
+                        if (G[p].body.size() == it->before.size()) {
+                            bool equal = true;
+                            for (size_t z = 0; z < G[p].body.size(); ++z) {
+                                if (!(G[p].body[z] == it->before[z])) { equal = false; break; }
+                            }
+                            if (equal) { pidx = (int)p; break; }
+                        }
+                    }
+                }
+                if (pidx == 0) {
+                    // augmented start -> accept on $
+                    ACTION[(int)i]["$"] = "accept";
+                }
+                else if (pidx != -1) {
+                    for (set<string>::const_iterator la = it->lookahead.begin(); la != it->lookahead.end(); ++la) {
+                        ACTION[(int)i][*la] = string("reduce ") + to_string(pidx);
+                    }
+                }
+            }
+        }
+        // shifts/gotos from transitions
+        for (map<pair<int, string>, int>::const_iterator it = trans.begin(); it != trans.end(); ++it) {
+            int from = it->first.first;
+            string symstr = it->first.second; // e.g. "T:name" or "N:name"
+            int to = it->second;
+            if (from != (int)i) continue;
+            // parse symstr
+            if (symstr.size() > 2 && symstr[0] == 'T' && symstr[1] == ':') {
+                string tname = symstr.substr(2);
+                ACTION[(int)i][tname] = string("shift ") + to_string(to);
+            }
+            else if (symstr.size() > 2 && symstr[0] == 'N' && symstr[1] == ':') {
+                string ntname = symstr.substr(2);
+                GOTO[(int)i][ntname] = to_string(to);
+            }
+        }
+    }
+
+    // --- Convert tokens to list of token types ---
+    vector<string> input;
+    for (size_t i = 0;i < tokens.size();++i) input.push_back(tokens[i].type);
+
+    // --- Parsing (shift-reduce) ---
+    vector<int> stateStack;
+    stateStack.push_back(0);
+    int pos = 0;
+
+    while (true) {
+        int s = stateStack.back();
+        if (pos >= (int)input.size()) { cout << "NO\n"; return 0; }
+        string a = input[pos];
+
+        if (ACTION[s].find(a) == ACTION[s].end()) {
+            cout << "NO\n";
+            return 0;
+        }
+        string act = ACTION[s][a];
+
+        if (act.size() >= 5 && act.substr(0, 5) == "shift") {
+            int to = atoi(act.substr(6).c_str());
+            stateStack.push_back(to);
+            pos++;
+            continue;
+        }
+        else if (act.size() >= 6 && act.substr(0, 6) == "reduce") {
+            int pidx = atoi(act.substr(7).c_str()); // production index in G
+            Production& P = G[pidx];
+            int popCount = (int)P.body.size();
+            for (int k = 0;k < popCount;k++) {
+                if (stateStack.empty()) { cout << "NO\n"; return 0; }
+                stateStack.pop_back();
+            }
+            int st = stateStack.back();
+            string A = P.left;
+            if (GOTO[st].find(A) == GOTO[st].end()) { cout << "NO\n"; return 0; }
+            int gotoState = atoi(GOTO[st][A].c_str());
+            stateStack.push_back(gotoState);
+            continue;
+        }
+        else if (act == "accept") {
+            cout << "SI\n";
+            return 0;
+        }
+        else {
+            cout << "NO\n";
+            return 0;
+        }
+    }
+
+    return 0;
+}
